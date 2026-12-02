@@ -71,9 +71,14 @@ static/arcade/covers/
 static/bios/
 
 # Generated during Mac/AppImage builds (deno task arcade:bundle) so the arcade
-# core and local MAME config files are embedded into the self-contained binary
-# without committing bulky/runtime-local artifacts.
+# core is embedded into the self-contained binary without committing
+# bulky/runtime-local artifacts.
 static/arcade/emularity/engine/
+# The MAME control maps are generated too, but by `deno task build` itself
+# (deno task arcade:configs) — the deploy needs them as much as a binary does.
+# They are a few KB each, copied from the committed data/arcade-cfg/ plus an
+# optional local OpenEmu import, so the generated copies stay out of git while
+# the source of truth is tracked.
 static/arcade/cfg/
 
 # Downloaded by deno task naomi:core (part of deno task build) — the Flycast

@@ -467,7 +467,7 @@ different pad, and we can only patch one of them.**
 | ------------------------ | -------------------------------------------------------------------------------------- | ---------- |
 | Browser Gamepad API      | The raw report. Varies by pad, OS, browser and cable-vs-Bluetooth.                     | No         |
 | `CMGGamepadCompat`       | Patches `navigator.getGamepads()` to the standard layout. Everything in JS reads this. | Yes        |
-| MAME's SDL (arcade only) | Its **own** enumeration, taken from the `gamepadconnected` event.                      | **No**     |
+| MAME's SDL (arcade only) | Its **own** enumeration from the `gamepadconnected` event — often nothing at all.      | **No**     |
 
 That third row is the one that surprises people. The plugin can only replace
 `navigator.getGamepads()`; it cannot touch the event object MAME already used to
@@ -514,21 +514,51 @@ Nintendo B, so "press A" is ambiguous and `FBTN_BOTTOM` is not.
    HID_ (~10 axes; **raw 12–15 are Home/Capture/ZR, not directions** — the D-pad
    is an encoded hat on `axes[9]`). Reading raw 12–15 on the latter gives a
    stuck D-pad-right from ZR.
-5. **Editing a shipped `.cfg` wipes the emulator's saved state.** The
+5. **A control map that is not generated is not shipped.** `static/arcade/cfg/`
+   — the directory the player fetches — is generated from the committed
+   `data/arcade-cfg/` by `deno task arcade:configs`, and is gitignored. That
+   step used to run only in the desktop-binary builds, so the deploy served no
+   cfg at all (`/arcade/cfg/default.cfg` → 404) and every web player got MAME's
+   stock defaults instead of the authored layout — the other half of issue #126.
+   It is part of `deno task build` now; check that URL first when a layout is
+   right locally and wrong on the deploy.
+6. **Editing a shipped `.cfg` wipes the emulator's saved state.** The
    `fileSystemKey` is an FNV-1a hash of the cfg bytes, so any edit starts a
    fresh IndexedDB store. That is deliberate — it is how updated control maps
    reach players who already ran the game — but it also **unmasks latent input
    bugs** the old store was papering over. An unrelated-looking cfg edit
    "breaking" the D-pad is this.
 
-### The escape hatch: mirror to a keystroke
+### The arcade player types; it does not joystick
 
-When a binding has to work on every pad, **don't fight the joycode — send the
-key**. `default.cfg` already binds the keyboard for directions, Start and coin,
-and a keystroke is immune to both the joystick-numbering (trap 1, 2) and
-raw-button-count (trap 3, 4) problems at once. That is why
-[`static/arcade/play.html`](static/arcade/play.html) drives Start as `KEYCODE_1`
-and the D-pad as arrow keys rather than trusting `JOYCODE_1_*`.
+**Every** arcade binding reaches MAME as a keystroke, not as a joycode.
+[`static/arcade/play.html`](static/arcade/play.html) reads the cfgs it is about
+to mount and, for each port that names both a `KEYCODE_*` and a `JOYCODE_1_*`,
+holds that KEY while the pad control is pressed. So keep a keyboard key beside
+every joycode in `data/arcade-cfg/*.cfg`: a port carrying a joycode and no key
+is a port the pad cannot reach, and two ports sharing one key are two actions
+the pad cannot tell apart. The joycodes stay for the boots where SDL does see
+the pad — key and joycode press the same input port, so nothing double-fires.
+
+A keystroke is immune to the joystick-numbering (traps 1, 2) and
+raw-button-count (traps 3, 4) problems at once — and to the worst one, which is
+that **MAME often has no joysticks at all.** SDL enumerates pads from inside the
+game frame, and a browser hands a document no pads until that document has had a
+gamepad gesture of its own; on a phone the player taps the launcher and never
+touches the frame. Issue #126 is that failure in full: a Pixel 9 with a Backbone
+or a Logitech F310 had a working D-pad and Start — the only two inputs mirrored
+at the time — and not one working attack button. The mirror also inherits
+whatever the Button Mapping Wizard knows about a pad, since it reads the
+plugin's normalized view; the joycode path never could.
+
+A board that ships no cfg of its own (a BYOB board) falls back to MAME's stock
+pairing: `P1_BUTTONn` on pad slot n-1, keys `LCTRL LALT SPACE LSHIFT Z X C V`.
+
+The launcher's own pad→key bridge stands down for this frame — `play.html` sets
+`window.__cmgFrameOwnsPadKeys`, which `static/gamepad-support.js` checks before
+dispatching. Its mapping is the generic Phaser one and cannot express a
+six-button fighter; it was pressing a second, wrong port on every button (its
+face-bottom key is Space, MAME's stock Hard Kick).
 
 ### MAME's `P1_BUTTONn` is not the game's button order
 
@@ -548,9 +578,11 @@ and `LK MK HK` = face-bottom, face-right, R2.
 A hidden Browser pane pauses `requestAnimationFrame` and throttles intervals to
 ≥1s, so the real poll loop can't be driven there. Stub `navigator.getGamepads`
 and call the exposed hook directly — `window.__cmgArcadeInput.poll()` for the
-arcade player — and remember to reproduce **pad indices**, since that is the
+arcade player, with `.keysDown()` and `.mirror()` to read back what MAME is
+being handed — and remember to reproduce **pad indices**, since that is the
 variable most bugs hide in. The committed suites live in `tests/e2e/`
-(`launcher_pad_harness.ts`).
+(`launcher_pad_harness.ts`, and `arcade_pad_mirror_test.ts` for the arcade
+player's layout over the cfgs this repo ships).
 
 ## Importing an OpenEmu game library
 

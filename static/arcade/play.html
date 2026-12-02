@@ -57,6 +57,16 @@
     <script>
       (function () {
         "use strict";
+
+        // This frame does its own pad→keyboard translation (see the mirror
+        // below), so the launcher's generic bridge (static/gamepad-support.js)
+        // must stand down for it. That bridge speaks the Phaser mapping — its
+        // face-bottom key is Space, which is MAME's stock Hard Kick — so every
+        // button it typed pressed a SECOND, wrong arcade port alongside the
+        // right one. Set before anything is fetched, so no frame of the
+        // launcher's poll loop can slip in ahead of it.
+        window.__cmgFrameOwnsPadKeys = true;
+
         // Internet Archive emulation engine — hosts the MAME WASM cores and a
         // per-game JSON recipe (driver, core filenames, native resolution).
         // AppImage builds mirror these under ENGINE_LOCAL; browser/deploy builds
@@ -153,6 +163,13 @@
         }
 
         function qsRun(shift) {
+          // The gesture types Shift and F7 itself, so the pad→key mirror has to
+          // let go for its duration: a button still holding Shift (sfex2 puts
+          // Light Punch there) would turn this LOAD into a SAVE, and MAME's
+          // slot prompt takes the next key it sees. Release what is held, then
+          // keep the mirror down until the gesture is through.
+          qsBusyUntil = Date.now() + 700;
+          pumpMirror([], false);
           // Shift is a real key to MAME's SDL layer, so hold it around F7 the
           // way a keyboard would, then answer the slot prompt.
           if (shift) qsKey("ShiftLeft", "Shift", 16, "keydown", true);
@@ -167,10 +184,25 @@
           }, 400);
         }
 
-        // ── Start → START1 ─────────────────────────────────────────────────
-        // Start is mirrored into KEYCODE_1 (START1's stock key, kept in the
-        // shipped cfg) rather than left to the cfg's JOYCODE binding, because
-        // the joycode path fails in two independent ways:
+        // ── Pad → keyboard mirror ──────────────────────────────────────────
+        // MAME is driven from here through the KEYBOARD, not the joystick:
+        // every pad button a cfg binds is pressed as the keyboard key that the
+        // same cfg port names beside it. sfex2's Light Punch, for instance, is
+        // "KEYCODE_LSHIFT OR JOYCODE_1_BUTTON3", so pad face-left holds Shift.
+        // The JOYCODE half of each pair reaches MAME only when MAME's own SDL
+        // joystick layer sees the pad, and it often does not:
+        //
+        //   0. No joysticks at all. SDL enumerates pads once, at boot, from
+        //      inside THIS frame — and a browser hands a document no pads
+        //      until that document has had a gamepad gesture of its own. On a
+        //      phone the player never touches the game frame; they tap the
+        //      launcher. SDL therefore comes up with zero joysticks and every
+        //      JOYCODE in every cfg is dead, while the compat plugin
+        //      (installed with sourceParent) goes on reading the launcher's
+        //      pads perfectly. That is issue #126: on a Pixel 9 with a
+        //      Backbone or a Logitech F310, sfex2 had a working D-pad and
+        //      Start — the only two inputs mirrored here at the time — and not
+        //      one working attack button.
         //
         //   1. Button count. SDL registers each pad with the RAW button count
         //      from the browser's gamepadconnected event — the compat plugin
@@ -191,47 +223,258 @@
         //      getGamepads(), but SDL enumerated the pads before that and
         //      keeps its own numbering, so it cannot rescue this.
         //
-        // Reading the compat plugin's chosen pad here and pressing the KEY
-        // sidesteps both: it is index-agnostic and count-agnostic. On pads
-        // whose Start does reach MAME, key and joycode press the same input
-        // port, so nothing double-fires.
-        var START_BTN = 9;
-        var startKeyDown = false;
+        //   3. The D-pad on a Nintendo-HID SNES pad is an encoded HAT on
+        //      axes[9] — raw 12-15 are the Home/Capture/ZR bits. The compat
+        //      plugin folds that hat into standard buttons 12-15, but only in
+        //      getGamepads(), which MAME's SDL layer never reads; the
+        //      axis-switch fallback in the cfg points at axes 0/1, flat on
+        //      this pad.
+        //
+        // A key is immune to all four: no joystick layer, no joystick number,
+        // no button count. Where joycodes DO reach MAME, the key and the
+        // joycode press the same input port, so nothing double-fires.
+        //
+        // The pairs are read out of the cfgs this boot mounts rather than
+        // hardcoded, so the cfg stays the one place a board's layout lives —
+        // and a port that names no keyboard key gets no pad mirror, which is
+        // what keeps SERVICE (sfex2.cfg, F2 only) off the pad.
 
-        function setStartKey(down) {
-          if (down === startKeyDown) return;
-          startKeyDown = down;
-          qsKey("Digit1", "1", 49, down ? "keydown" : "keyup", false);
+        // MAME keycode name → [event.code, event.key, keyCode]. MAME's SDL
+        // layer reads code and keyCode, so both have to be right.
+        var KEY_IDS = {
+          UP: ["ArrowUp", "ArrowUp", 38],
+          DOWN: ["ArrowDown", "ArrowDown", 40],
+          LEFT: ["ArrowLeft", "ArrowLeft", 37],
+          RIGHT: ["ArrowRight", "ArrowRight", 39],
+          LCONTROL: ["ControlLeft", "Control", 17],
+          RCONTROL: ["ControlRight", "Control", 17],
+          LSHIFT: ["ShiftLeft", "Shift", 16],
+          RSHIFT: ["ShiftRight", "Shift", 16],
+          LALT: ["AltLeft", "Alt", 18],
+          RALT: ["AltRight", "Alt", 18],
+          SPACE: ["Space", " ", 32],
+          ENTER: ["Enter", "Enter", 13],
+          TAB: ["Tab", "Tab", 9],
+          BACKSPACE: ["Backspace", "Backspace", 8],
+          ESC: ["Escape", "Escape", 27],
+          MINUS: ["Minus", "-", 189],
+          EQUALS: ["Equal", "=", 187],
+          OPENBRACE: ["BracketLeft", "[", 219],
+          CLOSEBRACE: ["BracketRight", "]", 221],
+          COLON: ["Semicolon", ";", 186],
+          QUOTE: ["Quote", "'", 222],
+          BACKSLASH: ["Backslash", "\\", 220],
+          COMMA: ["Comma", ",", 188],
+          STOP: ["Period", ".", 190],
+          SLASH: ["Slash", "/", 191],
+          TILDE: ["Backquote", "`", 192],
+        };
+        (function () {
+          for (var i = 0; i < 26; i++) {
+            var ch = String.fromCharCode(65 + i);
+            KEY_IDS[ch] = ["Key" + ch, ch.toLowerCase(), 65 + i];
+          }
+          for (var d = 0; d <= 9; d++) {
+            KEY_IDS[String(d)] = ["Digit" + d, String(d), 48 + d];
+          }
+          for (var f = 1; f <= 12; f++) {
+            KEY_IDS["F" + f] = ["F" + f, "F" + f, 111 + f];
+          }
+        })();
+
+        // An analog axis counts as a direction press past this much deflection,
+        // matching what MAME's own *AXIS_*_SWITCH bindings do with the stick.
+        var AXIS_ON = 0.5;
+
+        // Set by qsRun while the quick save/load gesture owns the keyboard.
+        var qsBusyUntil = 0;
+
+        // The baseline mirror: Start and the directions, in place before any
+        // cfg is fetched and kept even if that fetch or the parse fails. They
+        // are default.cfg's own direction bindings plus START1's stock key, so
+        // a cfg that parses only adds the same entries back — addMirror dedupes
+        // them.
+        var BASE_MIRROR = [
+          { btn: 9, key: KEY_IDS["1"] },
+          { btn: 12, key: KEY_IDS.UP },
+          { btn: 13, key: KEY_IDS.DOWN },
+          { btn: 14, key: KEY_IDS.LEFT },
+          { btn: 15, key: KEY_IDS.RIGHT },
+          { axis: 1, dir: -1, key: KEY_IDS.UP },
+          { axis: 1, dir: 1, key: KEY_IDS.DOWN },
+          { axis: 0, dir: -1, key: KEY_IDS.LEFT },
+          { axis: 0, dir: 1, key: KEY_IDS.RIGHT },
+        ];
+
+        // event.code → { id: KEY_IDS entry, srcs: pad controls, down: held }.
+        // Keyed by the KEY, not by the pad control, so two ports naming the
+        // same key (default.cfg binds every direction to both P1_JOYSTICK_* and
+        // UI_*) share one held state — otherwise one entry's keyup would cancel
+        // the other's keydown.
+        var mirror = {};
+
+        function addMirror(entries) {
+          for (var i = 0; i < entries.length; i++) {
+            var e = entries[i];
+            if (!e || !e.key) continue;
+            var slot = mirror[e.key[0]];
+            if (!slot) slot = mirror[e.key[0]] = { id: e.key, srcs: [], down: false };
+            var dup = false;
+            for (var j = 0; j < slot.srcs.length; j++) {
+              var s = slot.srcs[j];
+              if (s.btn === e.btn && s.axis === e.axis && s.dir === e.dir) {
+                dup = true;
+                break;
+              }
+            }
+            if (!dup) slot.srcs.push({ btn: e.btn, axis: e.axis, dir: e.dir });
+          }
+        }
+        addMirror(BASE_MIRROR);
+
+        function srcActive(pads, s) {
+          if (typeof s.btn === "number") return anyPressed(pads, s.btn);
+          if (typeof s.axis !== "number") return false;
+          for (var i = 0; i < pads.length; i++) {
+            var v = pads[i].axes && pads[i].axes[s.axis];
+            if (typeof v !== "number") continue;
+            if (s.dir < 0 ? v <= -AXIS_ON : v >= AXIS_ON) return true;
+          }
+          return false;
         }
 
-        // ── D-pad → arrow keys ─────────────────────────────────────────────
-        // default.cfg binds the D-pad to JOYCODE_1_BUTTON13-16 (Gamepad-API
-        // 12-15), which is right for a standard-mapping pad but cannot work on
-        // the Nintendo-HID SNES pad: there, raw 12-15 are the Home/Capture/ZR
-        // bits and the real D-pad is an encoded HAT on axes[9]. The compat
-        // plugin folds that hat into standard buttons 12-15 — but only in
-        // getGamepads(), which MAME's SDL layer never reads. So the joycode
-        // path sees no D-pad at all, and the axis-switch fallback in the cfg
-        // points at axes 0/1, which are flat on this pad.
-        //
-        // Mirroring into the arrow keys fixes it for every pad at once:
-        // default.cfg already binds KEYCODE_UP/DOWN/LEFT/RIGHT to
-        // P1_JOYSTICK_* and to the UI_* menu ports, and a key is immune to
-        // both the joystick-numbering and raw-button-count problems described
-        // above.
-        var DPAD = [
-          { btn: 12, code: "ArrowUp", key: "ArrowUp", keyCode: 38 },
-          { btn: 13, code: "ArrowDown", key: "ArrowDown", keyCode: 40 },
-          { btn: 14, code: "ArrowLeft", key: "ArrowLeft", keyCode: 37 },
-          { btn: 15, code: "ArrowRight", key: "ArrowRight", keyCode: 39 },
-        ];
-        var dpadDown = [false, false, false, false];
+        function setKeyDown(slot, down) {
+          if (down === slot.down) return;
+          slot.down = down;
+          qsKey(slot.id[0], slot.id[1], slot.id[2], down ? "keydown" : "keyup", false);
+        }
 
-        function setDpadKey(i, down) {
-          if (down === dpadDown[i]) return;
-          dpadDown[i] = down;
-          var d = DPAD[i];
-          qsKey(d.code, d.key, d.keyCode, down ? "keydown" : "keyup", false);
+        // Hold every mirrored key whose pad control is pressed and release the
+        // rest. Called with no pads, or with the OSD open, it releases
+        // everything — so unplugging a pad or opening the Guide mid-hold can
+        // never leave a key stuck down inside MAME.
+        function pumpMirror(pads, osdOpen) {
+          var live = !osdOpen && Date.now() >= qsBusyUntil &&
+            !!(pads && pads.length);
+          for (var code in mirror) {
+            var slot = mirror[code];
+            var down = false;
+            if (live) {
+              for (var i = 0; i < slot.srcs.length; i++) {
+                if (srcActive(pads, slot.srcs[i])) {
+                  down = true;
+                  break;
+                }
+              }
+            }
+            setKeyDown(slot, down);
+          }
+        }
+
+        // MAME's stock keyboard keys for P1_BUTTON1-8, in PAD order: MAME's own
+        // joystick defaults put P1_BUTTONn on JOYCODE_1_BUTTONn, i.e. pad slot
+        // n-1. Used only for a board that ships no cfg naming its buttons — a
+        // BYOB board — where there is no port list to read pairs out of and
+        // MAME's internal defaults are all the layout there is.
+        var STOCK_BUTTON_KEYS = [
+          "LCONTROL", "LALT", "SPACE", "LSHIFT", "Z", "X", "C", "V",
+        ];
+
+        // One <newseq> read back as pad→key pairs. Each plain alternative in
+        // the sequence is either the key this port answers to or a pad control
+        // that presses it; an alternative made of several codes (a chord, or a
+        // NOT term) is skipped, since there is no single key to mirror it onto.
+        function seqMirror(out, seq) {
+          var alts = String(seq || "").split(/\s+OR\s+/);
+          var key = null;
+          var srcs = [];
+          for (var i = 0; i < alts.length; i++) {
+            var tok = alts[i].trim();
+            if (!tok || /\s/.test(tok)) continue;
+            var m = /^KEYCODE_(.+)$/.exec(tok);
+            if (m) {
+              if (key) continue;
+              if (KEY_IDS[m[1]]) key = KEY_IDS[m[1]];
+              else {
+                // A key this player cannot synthesize (a numpad code, say).
+                // Say so rather than silently dropping the pad binding that
+                // would have ridden on it.
+                try { console.warn("[arcade] no DOM key for KEYCODE_" + m[1] + "; that port keeps its joycode only"); } catch (_) {}
+              }
+              continue;
+            }
+            // JOYCODE_1 only. A JOYCODE_2_* binding is player two's, and this
+            // player's pad must not press player two's keys.
+            m = /^JOYCODE_1_BUTTON(\d+)$/.exec(tok);
+            if (m) {
+              srcs.push({ btn: parseInt(m[1], 10) - 1 });
+              continue;
+            }
+            m = /^JOYCODE_1_([XY])AXIS_(LEFT|RIGHT|UP|DOWN)_SWITCH$/.exec(tok);
+            if (m) {
+              srcs.push({
+                axis: m[1] === "X" ? 0 : 1,
+                dir: (m[2] === "LEFT" || m[2] === "UP") ? -1 : 1,
+              });
+            }
+          }
+          if (!key) return;
+          for (var j = 0; j < srcs.length; j++) {
+            srcs[j].key = key;
+            out.push(srcs[j]);
+          }
+        }
+
+        function cfgMirror(text) {
+          var out = [];
+          var doc = null;
+          try {
+            doc = new DOMParser().parseFromString(String(text), "application/xml");
+          } catch (_) { doc = null; }
+          if (!doc || doc.getElementsByTagName("parsererror").length) {
+            try { console.warn("[arcade] cfg did not parse; pad mirror keeps the defaults"); } catch (_) {}
+            return out;
+          }
+          var ports = doc.getElementsByTagName("port");
+          for (var i = 0; i < ports.length; i++) {
+            var seqs = ports[i].getElementsByTagName("newseq");
+            for (var s = 0; s < seqs.length; s++) {
+              if (seqs[s].getAttribute("type") !== "standard") continue;
+              seqMirror(out, seqs[s].textContent);
+            }
+          }
+          return out;
+        }
+
+        // Install the mirror for the cfg text this boot mounts (default first,
+        // then the driver's, the order MAME layers them in). Additive on top of
+        // BASE_MIRROR, so a cfg that is missing or unreadable costs the buttons
+        // it would have named and nothing else.
+        function installCfgMirror(texts) {
+          var derived = [];
+          for (var i = 0; i < texts.length; i++) {
+            if (texts[i]) derived = derived.concat(cfgMirror(texts[i]));
+          }
+          var named = false;
+          for (var j = 0; j < derived.length; j++) {
+            if (derived[j].btn >= 0 && derived[j].btn <= 7) {
+              named = true;
+              break;
+            }
+          }
+          if (!named) {
+            for (var b = 0; b < STOCK_BUTTON_KEYS.length; b++) {
+              derived.push({ btn: b, key: KEY_IDS[STOCK_BUTTON_KEYS[b]] });
+            }
+          }
+          addMirror(derived);
+        }
+
+        function cfgText(entry) {
+          if (!entry || !entry.data) return "";
+          try {
+            return new TextDecoder().decode(new Uint8Array(entry.data));
+          } catch (_) { return ""; }
         }
 
         // Every pad we are willing to read, normalized to the standard layout.
@@ -288,8 +531,7 @@
         function qsPoll() {
           var pads = inputPads();
           if (!pads.length) {
-            setStartKey(false);
-            for (var d = 0; d < DPAD.length; d++) setDpadKey(d, false);
+            pumpMirror(pads, false);
             return;
           }
           var osdOpen = false;
@@ -302,12 +544,9 @@
             qsLastTapAt = 0;
             if (qsPendingSave) { clearTimeout(qsPendingSave); qsPendingSave = 0; }
           }
-          // Start and the D-pad mirror into keys while the OSD is closed;
+          // Every mirrored pad control types its key while the OSD is closed;
           // opening the OSD mid-hold releases them.
-          setStartKey(!osdOpen && anyPressed(pads, START_BTN));
-          for (var k = 0; k < DPAD.length; k++) {
-            setDpadKey(k, !osdOpen && anyPressed(pads, DPAD[k].btn));
-          }
+          pumpMirror(pads, osdOpen);
 
           var anyOther = false;
           for (var b = 0; b < 20; b++) {
@@ -351,7 +590,24 @@
         // timers throttle to ≥1s there), so tap timing can't be driven through
         // the real poll loop — tests call poll() directly against a stubbed
         // navigator.getGamepads.
-        window.__cmgArcadeInput = { poll: qsPoll, pads: inputPads };
+        window.__cmgArcadeInput = {
+          poll: qsPoll,
+          pads: inputPads,
+          // The mirror is readable and loadable from here too: a test (or a
+          // pad-debug session) installs cfg text, polls against stubbed pads,
+          // and reads back which keys MAME is being handed.
+          installCfg: installCfgMirror,
+          mirror: function () {
+            var out = {};
+            for (var code in mirror) out[code] = mirror[code].srcs.slice();
+            return out;
+          },
+          keysDown: function () {
+            var out = [];
+            for (var code in mirror) if (mirror[code].down) out.push(code);
+            return out.sort();
+          },
+        };
 
         function postParent(type) {
           try { window.parent.postMessage({ type: type }, window.location.origin); } catch (_) {}
@@ -521,6 +777,13 @@
             var cfg = boot.cfg;
             var nr = boot.nr;
             var driver = boot.driver;
+            // The control map this board is about to boot with is also where
+            // the pad→key mirror comes from: whatever key a port names is what
+            // this player presses for that port's pad button.
+            installCfgMirror([
+              cfgText(boot.defaultCfg),
+              cfgText(boot.gameCfg),
+            ]);
             var romSource = localRomData !== null && typeof localRomData !== "undefined"
               ? MAMELoader.localFile(cfg.name || romName, localRomData)
               : MAMELoader.fetchFile(cfg.name || romName, romZip);

@@ -792,6 +792,19 @@ class GamepadManager {
     // propagate up through poll() and kill the entire polling loop.
     if (targetWin && !sameOrigin) return;
 
+    // Some frames translate the pad themselves and do it better than this
+    // generic mapping can. The arcade player (static/arcade/play.html) builds
+    // its keystrokes from the MAME cfg the board actually boots with, so its
+    // six-button fighter layout is exact; this mapping, meant for Phaser games,
+    // would press a SECOND and wrong MAME port on top of it (its face-bottom
+    // key is Space, MAME's stock Hard Kick, and its trigger keys are player
+    // two's). A frame that sets __cmgFrameOwnsPadKeys gets no keys from here.
+    if (targetWin) {
+      try {
+        if (targetWin.__cmgFrameOwnsPadKeys) return;
+      } catch (_) { /* ignore */ }
+    }
+
     const key = mapping.keyboardKey;
     const code = key === ' ' ? 'Space' : (key.length === 1 ? `Key${key.toUpperCase()}` : key);
 
